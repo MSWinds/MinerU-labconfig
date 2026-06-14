@@ -1,11 +1,18 @@
 # Copyright (c) Opendatalab. All rights reserved.
+import os
+import time as _time
+import urllib.request as _urllib_request
 from dataclasses import dataclass
 from typing import Annotated, Optional
 
 from fastapi import File, Form, HTTPException, Request, UploadFile
 
 from mineru.cli.backend_options import (
+    BACKEND_HYBRID_ENGINE,
+    BACKEND_HYBRID_HTTP_CLIENT,
     BACKEND_SCHEMA_EXTRA,
+    BACKEND_VLM_ENGINE,
+    BACKEND_VLM_HTTP_CLIENT,
     DEFAULT_BACKEND,
     DEFAULT_HYBRID_EFFORT,
     HYBRID_EFFORT_SCHEMA_EXTRA,
@@ -20,6 +27,68 @@ SWAGGER_UI_FILE_ARRAY_SCHEMA_EXTRA = {
     # FastAPI emits OpenAPI 3.1 byte arrays with contentMediaType.
     "items": {"type": "string", "format": "binary"}
 }
+
+# 部署补丁(本机 fork)：把"进程内引擎"后端自动改写为对应的 http-client，转发给常驻 vLLM server。
+# 本机 A4000 16GB 上常驻 server 已占满显存，若 API 再在进程内起 vLLM(vlm-engine/hybrid-engine)
+# 必 OOM。设置 MINERU_DEFAULT_SERVER_URL 后，同事可继续用 vlm-auto-engine/hybrid-auto-engine
+# (规范化为 *-engine)而无需手填 server_url——服务端透明改写到 *-http-client + server_url。
+# 与 gradio_app.py 的"默认走常驻 server"补丁同源。
+#
+# 重要架构决策(2026-06)：MINERU_DEFAULT_SERVER_URL 直连 vLLM server(mineru-openai-server:30000)，
+# **不经 TCP 代理**。原因：代理是裸 TCP relay，在 http-client 连接池 + keep-alive 下有断连竞态——
+# 服务端(uvicorn)5s 空闲会关掉 keep-alive 连接，而代理把这条已被服务端关闭的连接仍当通路，
+# 客户端复用时即报 "Server disconnected without sending a response" → 整本书(数百页、大量池化复用)
+# 必中 → 任务 failed → API 409。直连消除该竞态(整本 267 页实测稳过)。
+# 代理只保留"按需唤醒/闲置释放显存"职责：解析前先 poke MINERU_WAKE_URL(代理:30000)触发 docker start，
+# 再轮询直连 server 的 /health 直到就绪，然后把解析流量直接打到 server。
+_ENGINE_TO_HTTP_CLIENT = {
+    BACKEND_VLM_ENGINE: BACKEND_VLM_HTTP_CLIENT,
+    BACKEND_HYBRID_ENGINE: BACKEND_HYBRID_HTTP_CLIENT,
+}
+_HTTP_CLIENT_BACKENDS = {BACKEND_VLM_HTTP_CLIENT, BACKEND_HYBRID_HTTP_CLIENT}
+
+
+def _server_healthy(base_url: str, timeout: float = 2.0) -> bool:
+    try:
+        with _urllib_request.urlopen(f"{base_url.rstrip('/')}/health", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _ensure_server_awake(server_url: str) -> None:
+    """解析前确保常驻 vLLM server 就绪：若未就绪，poke 代理(MINERU_WAKE_URL)触发 docker start，
+    然后轮询直连 server 的 /health 直到 healthy 或超时。代理只负责唤醒，不在数据路径上。"""
+    if not server_url or _server_healthy(server_url):
+        return
+    wake_url = os.getenv("MINERU_WAKE_URL", "").strip()
+    if wake_url:
+        # 连一下代理的转发端口即可触发其 ensure_backend_up()(docker start)，无需等它的响应。
+        try:
+            with _urllib_request.urlopen(f"{wake_url.rstrip('/')}/health", timeout=5):
+                pass
+        except Exception:
+            pass  # 代理会在后台把 server 拉起；下面轮询直连 server 即可
+    deadline = _time.time() + float(os.getenv("MINERU_WAKE_TIMEOUT", "300"))
+    while _time.time() < deadline:
+        if _server_healthy(server_url):
+            return
+        _time.sleep(2)
+
+
+def _apply_default_server_url(backend: str, server_url: Optional[str]) -> tuple[str, Optional[str]]:
+    """若设了 MINERU_DEFAULT_SERVER_URL 且后端是进程内引擎，则改写为 http-client 并注入默认地址；
+    对所有走常驻 server 的 http-client 请求，解析前确保 server 已唤醒。
+    显式传了 server_url 的请求保持原样(尊重调用方意图)。"""
+    default_url = os.getenv("MINERU_DEFAULT_SERVER_URL", "").strip()
+    http_client_backend = _ENGINE_TO_HTTP_CLIENT.get(backend)
+    if default_url and http_client_backend is not None:
+        backend = http_client_backend
+        server_url = server_url or default_url
+    # 对最终落在常驻 server 上的 http-client 请求，先唤醒(仅当用的是默认地址时)。
+    if backend in _HTTP_CLIENT_BACKENDS and server_url and server_url == default_url:
+        _ensure_server_awake(server_url)
+    return backend, server_url
 
 
 @dataclass
@@ -217,6 +286,9 @@ async def parse_request_form(
     """解析 API/Router 共用的 multipart 表单，并保持 Swagger 参数同源。"""
     backend = validate_parse_backend(backend)
     effort = validate_parse_effort(effort)
+    # 部署补丁：进程内引擎 -> http-client + 默认代理地址(避免 API 自起 vLLM 把 GPU OOM)。
+    # 必须在 SSRF 策略校验之前改写，让策略看到的是最终的 *-http-client + server_url。
+    backend, server_url = _apply_default_server_url(backend, server_url)
     validate_public_http_client_request(
         public_bind_exposed=bool(
             getattr(request.app.state, "public_bind_exposed", False)

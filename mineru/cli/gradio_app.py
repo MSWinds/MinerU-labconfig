@@ -43,6 +43,7 @@ from mineru.cli.backend_options import (
     DEFAULT_HYBRID_EFFORT,
     HYBRID_EFFORT_CHOICES,
     HTTP_CLIENT_BACKEND_CHOICES,
+    BACKEND_HYBRID_HTTP_CLIENT,
     LOCAL_BACKEND_CHOICES,
 )
 from mineru.cli.client_side_output import regenerate_client_side_outputs
@@ -1851,7 +1852,12 @@ def main(ctx,
                     file_types=suffixes,
                     elem_classes=["mineru-upload-file"],
                 )
-                preferred_option = DEFAULT_BACKEND
+                # 本地部署默认走常驻 vLLM server(经 mineru-vllm-proxy 按需唤醒),
+                # 避免用户误选内嵌引擎后端导致 worker 各自拉起 vLLM、抢显存 OOM。
+                # 仅当 --enable-http-client 时生效；否则回退官方默认后端。
+                preferred_option = (
+                    BACKEND_HYBRID_HTTP_CLIENT if http_client_enable else DEFAULT_BACKEND
+                )
                 backend = gr.Dropdown(
                     build_backend_choices(http_client_enable, i18n),
                     label=i18n("backend"),
@@ -1863,10 +1869,16 @@ def main(ctx,
                     visible=frontend_managed_initial_visibility(is_http_client_backend(preferred_option)),
                     elem_classes=["mineru-client-options"],
                 ):
+                    # 默认指向宿主上的 mineru-vllm-proxy(按需唤醒常驻 vLLM)。
+                    # 注意：实际发起连接的是 mineru-api 容器，故用容器视角可达的地址。
+                    # 可用环境变量 MINERU_DEFAULT_SERVER_URL 覆盖(裸机直连时设为 http://localhost:30000)。
+                    default_server_url = os.getenv(
+                        "MINERU_DEFAULT_SERVER_URL", "http://host.docker.internal:30000"
+                    )
                     url = gr.Textbox(
                         label=i18n("server_url"),
-                        value='http://localhost:30000',
-                        placeholder='http://localhost:30000',
+                        value=default_server_url,
+                        placeholder=default_server_url,
                         info=i18n("server_url_info"),
                     )
                 # 下面这些选项在上传 office 文件时会被自动隐藏

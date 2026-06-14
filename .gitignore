@@ -57,3 +57,9 @@ _build/
 
 
 output/
+
+# Local lab deployment scratch files
+docker/compose.yaml.bak.*
+docker/compose.yaml.current-before-restore.*
+docker/global/Dockerfile.no-preload
+docs/test/

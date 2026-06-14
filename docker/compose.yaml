@@ -2,17 +2,25 @@ services:
   mineru-openai-server:
     image: mineru:latest
     container_name: mineru-openai-server
-    restart: always
+    # restart: "no" —— 由 mineru-vllm-proxy 按需启停。若设 always，docker 会自动重启被代理停掉的
+    # 容器，"闲置释放显存"就失效了。
+    restart: "no"
     profiles: ["openai-server"]
-    ports:
-      - 30000:30000
+    # 不映射宿主端口：本机 docker 网桥禁止容器经宿主网关回连，故全部走容器网络(docker_default)，
+    # 由 api/gradio/代理用容器名 mineru-openai-server:30000 直接访问。
     environment:
       MINERU_MODEL_SOURCE: local
     entrypoint: mineru-openai-server
+    # A4000 16GB 独占给 MinerU：--gpu-memory-utilization 限制 KV cache，常驻约 ~10GB，留余量给并发。
+    # --mm-processor-cache-gb 0：关闭 vLLM 多模态处理器缓存。该缓存在高并发图片请求下有竞态
+    # (vllm 0.21.0: mm_receiver_cache 丢条目 → "Expected a cached item for mm_hash" 断言 → 500)，
+    # 整本书(数百页=上百并发)几乎必触发，表现为客户端 "Server disconnected" → 任务 failed → API 409。
+    # 关掉它以重算换稳定(单页请求小，重算开销可忽略)。
     command:
       --host 0.0.0.0
       --port 30000
-      # --gpu-memory-utilization 0.5  # If encountering VRAM shortage, reduce the KV cache size by this parameter; if VRAM issues persist, try lowering it further to `0.4` or below.
+      --gpu-memory-utilization 0.6
+      --mm-processor-cache-gb 0
     ulimits:
       memlock: -1
       stack: 67108864
@@ -27,6 +35,36 @@ services:
               device_ids: ["0"]  # Modify for multiple GPUs: ["0", "1"]
               capabilities: [gpu]
 
+  # 按需唤醒 + 闲置自停代理：监听 30000，转发到 mineru-openai-server:30000。
+  # 首请求自动 docker start server 容器；连续 10 分钟无活动自动 docker stop，释放显存。
+  # 复用 mineru:latest(已含 python3)，挂载宿主 docker 二进制 + docker.sock 来启停容器。
+  mineru-vllm-proxy:
+    image: mineru:latest
+    container_name: mineru-vllm-proxy
+    restart: always
+    profiles: ["openai-server"]
+    environment:
+      MINERU_PROXY_PORT: "30000"
+      MINERU_BACKEND_HOST: mineru-openai-server
+      MINERU_BACKEND_PORT: "30000"
+      MINERU_IDLE_SECONDS: "600"
+      MINERU_SERVER_CONTAINER: mineru-openai-server
+    entrypoint: ["python3", "/opt/mineru_vllm_proxy.py"]
+    volumes:
+      - ../scripts/systemd/mineru_vllm_proxy.py:/opt/mineru_vllm_proxy.py:ro
+      - /usr/bin/docker:/usr/bin/docker:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    # 不映射宿主端口：转发端口 30000 只供 api/gradio 经容器网络(mineru-vllm-proxy:30000)访问。
+    # 若发布到宿主 0.0.0.0:30000，则任何对宿主该端口的 TCP 连接(端口扫描/探针/误触)都会经
+    # handle()->ensure_backend_up() 把 vLLM 唤醒——这正是我们要避免的"被探针唤醒"。故不发布。
+    healthcheck:
+      # 关键：探活打独立的存活端口 30001(容器内)，绝不能连转发端口 30000。
+      # 连 30000 会经 handle() 唤醒后端、并刷新闲置计时器，使"闲时释放显存"彻底失效(历史 bug)。
+      test: ["CMD-SHELL", "python3 -c \"import socket; socket.create_connection(('127.0.0.1',30001),2)\" || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
   mineru-api:
     image: mineru:latest
     container_name: mineru-api
@@ -36,13 +74,27 @@ services:
       - 8000:8000
     environment:
       MINERU_MODEL_SOURCE: local
+      # 关键：进程内引擎(vlm-engine/hybrid-engine，含旧别名 vlm-auto-engine/hybrid-auto-engine)
+      # 会让 api 在 GPU0 自起 vLLM——而常驻 server 已占满显存，必 OOM。设此变量后，api_request.py
+      # 补丁把这些后端透明改写为对应 *-http-client 并注入此地址。
+      # 直连 server(不经代理)：代理是裸 TCP relay，在 keep-alive 连接池下有断连竞态，整本书必中 409。
+      # 数据路径直连消除该竞态；唤醒职责交给 MINERU_WAKE_URL。
+      MINERU_DEFAULT_SERVER_URL: http://mineru-openai-server:30000
+      # 解析前 poke 代理触发 docker start，再轮询直连 server 的 /health 直到就绪。代理只管唤醒。
+      MINERU_WAKE_URL: http://mineru-vllm-proxy:30000
+      MINERU_WAKE_TIMEOUT: "300"
     entrypoint: mineru-api
-    command:
-      --host 0.0.0.0
-      --port 8000
-      # --allow-public-http-client  # Disabled by default; when binding to 0.0.0.0 or ::, this re-enables *-http-client backends and server_url. Enable only if you accept the SSRF risk.
-      # parameters for vllm-engine
-      # --gpu-memory-utilization 0.5  # If encountering VRAM shortage, reduce the KV cache size by this parameter; if VRAM issues persist, try lowering it further to `0.4` or below.
+    # --allow-public-http-client：api 绑 0.0.0.0 时默认会禁用 *-http-client 后端与 server_url(防 SSRF)。
+    # 本架构要让 api 把推理转发给常驻 vLLM server(经 mineru-vllm-proxy)，必须开启(内网部署，风险可接受)。
+    # --max-concurrency 30：http-client 后端向常驻 server 的并发上限(透传到 mineru_vl_utils)。
+    # 默认 100 会瞬间开 ~100 条并发连接，既超过本卡 KV cache 安全并发(~58x)，也让 TCP 代理在
+    # 整本书(数百页)持续高压下偶发断连(表现为 "Server disconnected" → 任务 409)。降到 30：
+    # 1-2 人用足够快，且 vLLM 与代理都稳。整本 267 页实测稳定通过。
+    command: ["--host", "0.0.0.0", "--port", "8000", "--allow-public-http-client", "--max-concurrency", "30"]
+    # 用本地源码树覆盖镜像内 PyPI 版本，注入"进程内引擎->http-client"改写补丁，无需重建镜像。
+    # 升级镜像后若版本不再匹配，移除此挂载并把补丁合进镜像。
+    volumes:
+      - ../mineru/cli/api_request.py:/usr/local/lib/python3.12/dist-packages/mineru/cli/api_request.py:ro
     ulimits:
       memlock: -1
       stack: 67108864
@@ -101,14 +153,22 @@ services:
       - 7860:7860
     environment:
       MINERU_MODEL_SOURCE: local
+      # UI 后端默认即为 hybrid-http-client。server_url 默认填**直连** server，与 api 的默认一致——
+      # UI 把该 server_url 透传给 api，api 据此既能自动唤醒(server_url==其默认值)又走直连路径，
+      # 从而 UI 解析整本书同样避开代理 keep-alive 断连竞态(否则会和 API 直发一样 409)。
+      MINERU_DEFAULT_SERVER_URL: http://mineru-openai-server:30000
     entrypoint: mineru-gradio
+    # 关键：--enable-http-client 让默认后端走 http-client，--api-url 把解析转发给独立 mineru-api，
+    # 于是 gradio 不再自己内嵌 vLLM 引擎(根除 7.9GB 僵尸)。用户无需手动改后端，开箱即走常驻 server。
     command:
       --server-name 0.0.0.0
       --server-port 7860
-      # --enable-api false  # If you want to disable the API, set this to false
-      # --max-convert-pages 20  # If you want to limit the number of pages for conversion, set this to a specific number
-      # parameters for vllm-engine
-      # --gpu-memory-utilization 0.5  # If encountering VRAM shortage, reduce the KV cache size by this parameter; if VRAM issues persist, try lowering it further to `0.4` or below.
+      --enable-http-client true
+      --api-url http://mineru-api:8000
+    # 用本地源码树的 gradio_app.py 覆盖镜像内 PyPI 版本(两者均为 3.3.1，行号一致)。
+    # 注入"默认走常驻 server"补丁，无需重建 33GB 镜像。升级镜像后若版本不再匹配，移除此挂载。
+    volumes:
+      - ../mineru/cli/gradio_app.py:/usr/local/lib/python3.12/dist-packages/mineru/cli/gradio_app.py:ro
     ulimits:
       memlock: -1
       stack: 67108864
